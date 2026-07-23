@@ -1,0 +1,264 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RiSearchLine } from "@remixicon/react";
+import { useInfiniteQuery } from "@tanstack/react-query";
+
+import { PageHeading } from "@/components/dashboard/page-heading";
+import {
+  type SessionSortKey,
+  type SessionSortState,
+  SessionsTableCard,
+} from "@/components/dashboard/sessions-table-card";
+import {
+  DETAIL_QUERY_PARAM,
+  DetailDrawer,
+} from "@/components/dashboard/site-pages/detail-query-modal";
+import { useDashboardQuery } from "@/components/dashboard/site-pages/use-dashboard-query";
+import { useInfiniteTableSentinel } from "@/components/dashboard/use-infinite-table-sentinel";
+import { Input } from "@/components/ui/input";
+import {
+  pushUrlWithoutNavigation,
+  replaceUrlWithoutNavigation,
+  useLiveSearchParams,
+} from "@/lib/client-history";
+import { fetchSessions } from "@/lib/dashboard/client-data";
+import type { DashboardFilters, TimeWindow } from "@/lib/dashboard/query-state";
+import dynamic from "@/lib/dynamic";
+import type { JourneySession } from "@/lib/edge-client";
+import type { Locale } from "@/lib/i18n/config";
+import type { AppMessages } from "@/lib/i18n/messages";
+
+interface SessionsClientPageProps {
+  locale: Locale;
+  messages: AppMessages;
+  siteId: string;
+  pathname: string;
+}
+
+const SESSION_PAGE_SIZE = 50;
+const SESSION_SKELETON_ROWS = 8;
+
+const SessionDetailClientPage = dynamic(
+  () =>
+    import("@/components/dashboard/site-pages/session-detail-client-page").then(
+      (module) => module.SessionDetailClientPage,
+    ),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="p-6 text-sm text-muted-foreground">Loading...</div>
+    ),
+  },
+);
+
+const DEFAULT_SESSION_SORT: SessionSortState = {
+  key: "startedAt",
+  direction: "desc",
+};
+
+function appendUniqueSessions(
+  current: JourneySession[],
+  incoming: JourneySession[],
+): JourneySession[] {
+  if (current.length === 0) return incoming;
+  const seen = new Set(current.map((row) => row.sessionId));
+  const nextRows = incoming.filter((row) => !seen.has(row.sessionId));
+  return nextRows.length > 0 ? [...current, ...nextRows] : current;
+}
+
+function detailQueryTarget(
+  pathname: string,
+  searchParams: URLSearchParams,
+  detailId: string,
+): string {
+  const params = new URLSearchParams(searchParams.toString());
+  params.set(DETAIL_QUERY_PARAM, detailId);
+  params.delete("visitorId");
+  params.delete("sessionId");
+  const query = params.toString();
+  return query ? `${pathname}?${query}` : pathname;
+}
+
+export function SessionsClientPage({
+  locale,
+  messages,
+  siteId,
+  pathname,
+}: SessionsClientPageProps) {
+  const labels = messages.sessions;
+  const { filters, window: timeWindow } = useDashboardQuery() as {
+    filters: DashboardFilters;
+    window: TimeWindow;
+  };
+  const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [sort, setSort] = useState<SessionSortState>(DEFAULT_SESSION_SORT);
+  const searchParams = useLiveSearchParams();
+  const detailSessionId = searchParams.get(DETAIL_QUERY_PARAM)?.trim() || "";
+  const openedDetailFromListRef = useRef(false);
+  const filtersKey = useMemo(() => JSON.stringify(filters ?? {}), [filters]);
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      setDebouncedQuery(query.trim());
+    }, 300);
+    return () => window.clearTimeout(timeoutId);
+  }, [query]);
+
+  useEffect(() => {
+    if (!detailSessionId) {
+      openedDetailFromListRef.current = false;
+    }
+  }, [detailSessionId]);
+
+  const {
+    data,
+    error: queryError,
+    fetchNextPage,
+    hasNextPage,
+    isFetchNextPageError,
+    isFetching,
+    isFetchingNextPage,
+    isPending,
+  } = useInfiniteQuery({
+    queryKey: [
+      "dashboard",
+      "sessions",
+      siteId,
+      timeWindow.from,
+      timeWindow.to,
+      timeWindow.timeZone,
+      filtersKey,
+      debouncedQuery,
+      sort.key,
+      sort.direction,
+    ],
+    queryFn: ({ pageParam, signal }) =>
+      fetchSessions(siteId, timeWindow, filters, {
+        page: pageParam,
+        pageSize: SESSION_PAGE_SIZE,
+        sortBy: sort.key,
+        sortDir: sort.direction,
+        search: debouncedQuery,
+        signal,
+      }),
+    initialPageParam: 1,
+    getNextPageParam: (lastPage) =>
+      lastPage.meta.hasMore ? lastPage.meta.nextPage : undefined,
+    enabled: typeof window !== "undefined",
+  });
+  const rows = useMemo(
+    () =>
+      data?.pages.reduce<JourneySession[]>(
+        (current, page) => appendUniqueSessions(current, page.data),
+        [],
+      ) ?? [],
+    [data?.pages],
+  );
+  const loadingInitial = isPending;
+  const loadingMore = isFetchingNextPage;
+  const error = Boolean(queryError) && rows.length === 0;
+  const appendError = isFetchNextPageError;
+  const replacingRows = isPending || (isFetching && !isFetchingNextPage);
+  const hasMore = hasNextPage ?? false;
+  const loadNextPage = () => {
+    if (loadingInitial || loadingMore || appendError || !hasMore) return;
+    void fetchNextPage();
+  };
+
+  const sentinelRef = useInfiniteTableSentinel({
+    enabled:
+      !loadingInitial && !loadingMore && !appendError && !error && hasMore,
+    onReachEnd: loadNextPage,
+  });
+
+  const toggleSort = (key: SessionSortKey) => {
+    setSort((current) =>
+      current.key === key
+        ? {
+            key,
+            direction: current.direction === "desc" ? "asc" : "desc",
+          }
+        : { key, direction: "desc" },
+    );
+  };
+
+  const openSessionDetail = useCallback(
+    (sessionId: string) => {
+      openedDetailFromListRef.current = true;
+      pushUrlWithoutNavigation(
+        detailQueryTarget(pathname, searchParams, sessionId),
+      );
+    },
+    [pathname, searchParams],
+  );
+
+  const closeSessionDetail = useCallback(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has(DETAIL_QUERY_PARAM)) return;
+
+    if (openedDetailFromListRef.current) {
+      openedDetailFromListRef.current = false;
+      window.history.back();
+      return;
+    }
+
+    params.delete(DETAIL_QUERY_PARAM);
+    const query = params.toString();
+    replaceUrlWithoutNavigation(query ? `${pathname}?${query}` : pathname);
+  }, [pathname]);
+
+  return (
+    <div className="space-y-6">
+      <PageHeading
+        title={messages.sessions.title}
+        subtitle={messages.sessions.subtitle}
+      />
+
+      <div className="relative w-full sm:max-w-xs">
+        <RiSearchLine className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder={labels.search}
+          className="pl-8"
+        />
+      </div>
+
+      <SessionsTableCard
+        locale={locale}
+        messages={messages}
+        labels={labels}
+        rows={rows}
+        onOpenSession={openSessionDetail}
+        sort={sort}
+        onSort={toggleSort}
+        loadingRows={replacingRows}
+        loadingMore={loadingMore}
+        error={error}
+        appendError={appendError}
+        hasMore={hasMore}
+        skeletonRows={SESSION_SKELETON_ROWS}
+        sentinelRef={sentinelRef}
+      />
+
+      {detailSessionId ? (
+        <DetailDrawer
+          ariaLabel={messages.sessionDetail.visitDetailsTitle}
+          drawerKey={`session:${detailSessionId}`}
+          open={Boolean(detailSessionId)}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) closeSessionDetail();
+          }}
+        >
+          <SessionDetailClientPage
+            locale={locale}
+            messages={messages}
+            siteId={siteId}
+            pathname={pathname}
+            sessionId={detailSessionId}
+          />
+        </DetailDrawer>
+      ) : null}
+    </div>
+  );
+}
